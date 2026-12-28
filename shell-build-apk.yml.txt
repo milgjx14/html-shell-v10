@@ -1,0 +1,745 @@
+name: Build Universal HTML App Shell & Clone APK (v10)
+
+on:
+  push:
+    branches: [ main, master ]
+    paths-ignore:
+      - 'clones/**'
+  workflow_dispatch:
+    inputs:
+      clone_dir:
+        description: 'Optional clone folder (e.g. clones/clone123). Leave empty for main app or root clone.json.'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Ensure Pillow is installed for icon generation
+        run: python3 -c "import PIL" 2>/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq python3-pil)
+
+      - name: Prepare Capacitor project (Main app, clone_dir, or root clone.json)
+        env:
+          CLONE_DIR_INPUT: ${{ inputs.clone_dir }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          python3 - << 'PYEOF'
+          import os, re, json, base64, shutil, html as htmllib
+
+          def sanitize_app_id(raw, fallback_slug="app100"):
+              clean = re.sub(r"[^a-z0-9._]", "", str(raw or "").lower())
+              valid = []
+              for seg in clean.split("."):
+                  seg = re.sub(r"^[^a-z]+", "", seg)
+                  seg = re.sub(r"[^a-z0-9_]", "", seg)
+                  if len(seg) >= 2:
+                      valid.append(seg)
+              if len(valid) < 3:
+                  fb = re.sub(r"[^a-z0-9]", "", fallback_slug.lower()) or "app100"
+                  if not fb[0].isalpha():
+                      fb = "a" + fb
+                  return f"ir.nbclone.{fb}"
+              return ".".join(valid[:4])
+
+          def make_blank_html(app_name, theme_color):
+              col = re.sub(r"[^#a-fA-F0-9]", "", str(theme_color or "#0f766e")) or "#0f766e"
+              nm = htmllib.escape(str(app_name or "پوسته همه‌کاره آماده"))
+              return (
+                  '<!DOCTYPE html>\n<html lang="fa" dir="rtl">\n<head>\n'
+                  '  <meta charset="UTF-8">\n'
+                  '  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">\n'
+                  f'  <title>{nm}</title>\n'
+                  '  <style>*{box-sizing:border-box}body{margin:0;font-family:system-ui,Tahoma,sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;direction:rtl}'
+                  '.card{max-width:420px;width:92%;background:#fff;border:1px solid #cbd5e1;border-radius:18px;padding:22px;text-align:center}'
+                  f'button{{display:block;width:100%;padding:12px;border-radius:12px;border:none;background:{col};color:#fff;font-weight:800;margin-top:10px;cursor:pointer}}</style>\n'
+                  '</head>\n<body>\n  <div class="card">\n'
+                  f'    <h1>{nm}</h1>\n'
+                  '    <p>پوسته آماده است؛ از دکمه زیر می‌توانی فایل HTML دلخواهت را سوار کنی.</p>\n'
+                  '    <button onclick="window.__NB_SHELL && window.__NB_SHELL.openHub(\'clone\')">📄 سوار کردن فایل HTML / ساخت اپ</button>\n'
+                  '  </div>\n'
+                  '  <script>if(window.__NB_BOOT_HEARTBEAT)window.__NB_BOOT_HEARTBEAT();</script>\n'
+                  '</body>\n</html>\n'
+              )
+
+          if not os.path.exists("index.html"):
+              raise FileNotFoundError("index.html (Universal Bootloader v10) not found in repository root!")
+
+          clone_dir_input = (os.environ.get("CLONE_DIR_INPUT") or "").strip().strip("/")
+          run_num = (os.environ.get("RUN_NUMBER") or "1").strip()
+
+          src_dir = ""
+          if clone_dir_input:
+              norm_dir = os.path.normpath(clone_dir_input)
+              if norm_dir.startswith("..") or os.path.isabs(norm_dir):
+                  raise ValueError(f"Invalid clone_dir path: {clone_dir_input}")
+              if not os.path.isdir(norm_dir):
+                  raise FileNotFoundError(f"clone_dir not found: {norm_dir}")
+              src_dir = norm_dir
+          elif os.path.exists("clone.json"):
+              src_dir = "."
+
+          cfg = {
+              "appName": "نبض بورس پرو",
+              "appId": "ir.nabzebourse.pro",
+              "appKind": "native_nb",
+              "version": "10.0",
+              "showOrb": False,
+              "safeAreaPad": False,
+              "themeColor": "#0f766e",
+              "isClone": False,
+              "slug": ""
+          }
+
+          if src_dir:
+              cfg_path = os.path.join(src_dir, "clone.json")
+              if not os.path.exists(cfg_path):
+                  raise FileNotFoundError(f"clone.json not found in {src_dir}")
+              with open(cfg_path, "r", encoding="utf-8") as f:
+                  user_cfg = json.load(f)
+              for k in ["appName", "appId", "appKind", "version", "showOrb", "safeAreaPad", "themeColor", "isClone", "slug"]:
+                  if k in user_cfg and user_cfg[k] is not None:
+                      cfg[k] = user_cfg[k]
+              cfg["isClone"] = bool(clone_dir_input) or bool(user_cfg.get("isClone", True))
+
+          cfg["appName"] = re.sub(r"[\r\n]+", " ", str(cfg.get("appName") or "نبض بورس پرو")).strip()
+          raw_slug = re.sub(r"[^a-z0-9]+", "", str(cfg.get("slug") or (os.path.basename(src_dir) if clone_dir_input else "")).lower())[:20]
+          if not raw_slug or not raw_slug[0].isalpha():
+              raw_slug = "clone" + raw_slug
+          cfg["appId"] = sanitize_app_id(cfg.get("appId"), raw_slug)
+          cfg["appKind"] = "universal_html" if cfg.get("appKind") == "universal_html" else "native_nb"
+          cfg["version"] = re.sub(r"[\r\n]+", "", str(cfg.get("version") or "10.0")).strip() or "10.0"
+          cfg["showOrb"] = bool(cfg.get("showOrb", cfg["appKind"] == "universal_html"))
+          cfg["safeAreaPad"] = bool(cfg.get("safeAreaPad", cfg["appKind"] == "universal_html"))
+          theme_clean = re.sub(r"[^#a-fA-F0-9]", "", str(cfg.get("themeColor") or "#0f766e"))
+          if not re.match(r"^#[0-9a-fA-F]{6}$", theme_clean):
+              theme_clean = "#0f766e"
+          cfg["themeColor"] = theme_clean
+
+          if cfg["appId"] == "ir.nabzebourse.pro" and not clone_dir_input:
+              shortcut_scheme = "nabzebourse"
+          else:
+              shortcut_scheme = "nb" + re.sub(r"[^a-z0-9]", "", cfg["appId"].lower())[-16:]
+
+          os.makedirs("www", exist_ok=True)
+          with open("index.html", "r", encoding="utf-8") as f:
+              boot_html = f.read()
+
+          # تزریق پیکربندی کارخانه‌ای داخل بوت‌لودر (بدون دستکاری فایل اصلی مخزن)
+          cfg_js_obj = {
+              "appName": cfg["appName"],
+              "appId": cfg["appId"],
+              "appKind": cfg["appKind"],
+              "version": cfg["version"],
+              "showOrb": cfg["showOrb"],
+              "safeAreaPad": cfg["safeAreaPad"],
+              "themeColor": cfg["themeColor"],
+              "isClone": cfg["isClone"]
+          }
+          cfg_block = (
+              "/*__NB_FACTORY_CFG_START__*/\n"
+              f"    window.__NB_FACTORY_CONFIG = {json.dumps(cfg_js_obj, ensure_ascii=False, indent=6)};\n"
+              "    /*__NB_FACTORY_CFG_END__*/"
+          )
+          new_boot, n_rep = re.subn(
+              r"/\*__NB_FACTORY_CFG_START__\*/[\s\S]*?/\*__NB_FACTORY_CFG_END__\*/",
+              lambda _: cfg_block,
+              boot_html,
+              count=1
+          )
+          if n_rep != 1:
+              raise RuntimeError("Could not locate __NB_FACTORY_CFG_START__/__NB_FACTORY_CFG_END__ markers in index.html")
+
+          # جایگزینی آیکون اگر icon.png داخل پوشه کلون (یا ریشه) وجود دارد
+          icon_path = os.path.join(src_dir, "icon.png") if src_dir else ""
+          if icon_path and os.path.exists(icon_path):
+              with open(icon_path, "rb") as imgf:
+                  b64_ico = base64.b64encode(imgf.read()).decode("ascii")
+              new_uri = f'href="data:image/png;base64,{b64_ico}"'
+              new_boot, n_ico = re.subn(
+                  r'(id="app-icon-link"[^>]+?)href="data:image/png;base64,[^"]+"',
+                  lambda m: m.group(1) + new_uri,
+                  new_boot,
+                  count=1
+              )
+              if n_ico == 1:
+                  print(f"Embedded custom icon from {icon_path} ({len(b64_ico)} b64 chars).")
+              else:
+                  print("WARN: Could not replace app-icon-link URI in index.html; keeping default icon.")
+
+          with open(os.path.join("www", "index.html"), "w", encoding="utf-8") as f:
+              f.write(new_boot)
+
+          # انتخاب فایل app-core.html (کلون -> ریشه -> خالی برای پوسته عمومی)
+          core_candidate = os.path.join(src_dir, "app-core.html") if (src_dir and os.path.exists(os.path.join(src_dir, "app-core.html"))) else ""
+          if core_candidate:
+              shutil.copy2(core_candidate, os.path.join("www", "app-core.html"))
+              print(f"Copied core HTML from {core_candidate}")
+          elif os.path.exists("app-core.html") and not clone_dir_input:
+              shutil.copy2("app-core.html", os.path.join("www", "app-core.html"))
+              print("Copied core HTML from ./app-core.html")
+          elif cfg["appKind"] == "universal_html":
+              with open(os.path.join("www", "app-core.html"), "w", encoding="utf-8") as f:
+                  f.write(make_blank_html(cfg["appName"], cfg["themeColor"]))
+              print("Generated blank universal HTML for www/app-core.html")
+          else:
+              raise FileNotFoundError("app-core.html not found!")
+
+          pkg_slug = re.sub(r"[^a-z0-9-]+", "-", cfg["appId"].replace(".", "-")).strip("-") or "nb-shell-app"
+          semver = cfg["version"] if re.match(r"^\d+\.\d+\.\d+$", cfg["version"]) else (
+              f"{cfg['version']}.0" if re.match(r"^\d+\.\d+$", cfg["version"]) else "10.0.0"
+          )
+
+          with open("package.json", "w", encoding="utf-8") as f:
+              json.dump({
+                  "name": pkg_slug,
+                  "version": semver,
+                  "private": True,
+                  "dependencies": {
+                      "@capacitor/core": "^6.1.2",
+                      "@capacitor/android": "^6.1.2",
+                      "@capacitor/app": "^6.0.1"
+                  },
+                  "devDependencies": {
+                      "@capacitor/cli": "^6.1.2"
+                  }
+              }, f, indent=2)
+
+          with open("capacitor.config.json", "w", encoding="utf-8") as f:
+              json.dump({
+                  "appId": cfg["appId"],
+                  "appName": cfg["appName"],
+                  "webDir": "www",
+                  "bundledWebRuntime": False,
+                  "plugins": {
+                      "CapacitorHttp": { "enabled": True }
+                  },
+                  "android": {
+                      "allowMixedContent": True
+                  }
+              }, f, ensure_ascii=False, indent=2)
+
+          is_clone_flag = bool(clone_dir_input)
+          apk_name = f"Clone-{raw_slug}.apk" if is_clone_flag else ("CustomApp.apk" if src_dir else "NabzeBoursePro.apk")
+          release_tag = f"clone-{raw_slug}-{run_num}" if is_clone_flag else f"v10-build-{run_num}"
+          artifact_name = f"Clone-{raw_slug}-APK" if is_clone_flag else "NabzeBoursePro-v10-APK"
+          pkg_path = os.path.join(*cfg["appId"].split("."))
+
+          meta = {
+              "appName": cfg["appName"],
+              "appId": cfg["appId"],
+              "appKind": cfg["appKind"],
+              "version": cfg["version"],
+              "themeColor": cfg["themeColor"],
+              "isClone": is_clone_flag,
+              "hasRootClone": bool(src_dir),
+              "shortcutScheme": shortcut_scheme,
+              "pkgPath": pkg_path,
+              "apkName": apk_name,
+              "releaseTag": release_tag,
+              "artifactName": artifact_name
+          }
+          with open("build_meta.json", "w", encoding="utf-8") as f:
+              json.dump(meta, f, ensure_ascii=False, indent=2)
+
+          gh_env = os.environ.get("GITHUB_ENV")
+          if gh_env:
+              with open(gh_env, "a", encoding="utf-8") as ef:
+                  ef.write(f"NB_APP_NAME={cfg['appName']}\n")
+                  ef.write(f"NB_APP_ID={cfg['appId']}\n")
+                  ef.write(f"NB_VERSION={cfg['version']}\n")
+                  ef.write(f"NB_APK_NAME={apk_name}\n")
+                  ef.write(f"NB_RELEASE_TAG={release_tag}\n")
+                  ef.write(f"NB_ARTIFACT_NAME={artifact_name}\n")
+                  ef.write(f"NB_IS_CLONE={'true' if is_clone_flag else 'false'}\n")
+                  ef.write(f"NB_RELEASE_LATEST={'false' if is_clone_flag else 'true'}\n")
+
+          print("Prepared build target:", json.dumps(meta, ensure_ascii=False))
+          PYEOF
+
+      - name: Verify JS syntax of prepared www/index.html and www/app-core.html
+        run: |
+          python3 - << 'PYEOF'
+          import os, re, subprocess, sys
+          for path in ["www/index.html", "www/app-core.html"]:
+              if not os.path.exists(path):
+                  raise FileNotFoundError(f"{path} not found!")
+              with open(path, "r", encoding="utf-8") as f:
+                  txt = f.read()
+              scripts = re.findall(r"<script\b([^>]*)>([\s\S]*?)</script>", txt, re.I)
+              if not scripts:
+                  print(f"INFO: No <script> blocks in {path} (pure HTML/CSS).")
+                  continue
+              checked = 0
+              for idx, (attrs, sc) in enumerate(scripts):
+                  if not sc.strip():
+                      continue
+                  tm = re.search(r"\btype\s*=\s*['\"]?([^'\"\s>]+)", attrs, re.I)
+                  stype = tm.group(1).lower() if tm else ""
+                  if stype and stype not in ("text/javascript", "application/javascript", "module"):
+                      print(f"INFO: Skipping non-JS script #{idx+1} (type={stype}) in {path}.")
+                      continue
+                  ext = ".mjs" if stype == "module" else ".js"
+                  tmp = f"/tmp/ci_check_{os.path.basename(path)}_{idx}{ext}"
+                  with open(tmp, "w", encoding="utf-8") as sf:
+                      sf.write(sc)
+                  r = subprocess.run(["node", "--check", tmp], capture_output=True, text=True)
+                  if r.returncode != 0:
+                      print(f"SYNTAX ERROR in {path} script #{idx+1}:\n{r.stderr}", file=sys.stderr)
+                      sys.exit(1)
+                  checked += 1
+              print(f"OK node --check passed for {path} ({checked} JS script blocks checked of {len(scripts)}).")
+          PYEOF
+
+      - name: Install Capacitor dependencies
+        run: npm install
+
+      - name: Generate Android project, NBShell bridge, Safe-Mode shortcut, VPN reader and icons
+        run: |
+          npx cap add android
+          python3 - << 'PYEOF'
+          import os, re, io, json, base64
+          from xml.sax.saxutils import escape as xml_escape
+          from PIL import Image, ImageDraw
+
+          with open("build_meta.json", "r", encoding="utf-8") as f:
+              meta = json.load(f)
+
+          APP_NAME = meta["appName"]
+          APP_ID = meta["appId"]
+          PKG_PATH = meta["pkgPath"]
+          SCHEME = meta["shortcutScheme"]
+          THEME_COLOR = meta["themeColor"]
+
+          def android_str(val):
+              s = str(val or "").replace("\\", "\\\\").replace("'", "\\'").replace('"', '\\"')
+              return xml_escape(s)
+
+          ANDROID_DIR = "android"
+          RES_DIR = os.path.join(ANDROID_DIR, "app", "src", "main", "res")
+          MANIFEST_PATH = os.path.join(ANDROID_DIR, "app", "src", "main", "AndroidManifest.xml")
+          STRINGS_PATH = os.path.join(RES_DIR, "values", "strings.xml")
+          MAIN_ACTIVITY_DIR = os.path.join(ANDROID_DIR, "app", "src", "main", "java", PKG_PATH)
+          MAIN_ACTIVITY_PATH = os.path.join(MAIN_ACTIVITY_DIR, "MainActivity.java")
+          VARIABLES_GRADLE = os.path.join(ANDROID_DIR, "variables.gradle")
+
+          xml_dir = os.path.join(RES_DIR, "xml")
+          os.makedirs(xml_dir, exist_ok=True)
+          with open(os.path.join(xml_dir, "network_security_config.xml"), "w", encoding="utf-8") as f:
+              f.write(
+                  '<?xml version="1.0" encoding="utf-8"?>\n'
+                  '<network-security-config>\n'
+                  '    <base-config cleartextTrafficPermitted="true">\n'
+                  '        <trust-anchors>\n'
+                  '            <certificates src="system" />\n'
+                  '        </trust-anchors>\n'
+                  '    </base-config>\n'
+                  '</network-security-config>\n'
+              )
+
+          with open(os.path.join(xml_dir, "shortcuts.xml"), "w", encoding="utf-8") as f:
+              f.write(
+                  '<?xml version="1.0" encoding="utf-8"?>\n'
+                  '<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">\n'
+                  '    <shortcut\n'
+                  '        android:shortcutId="safe_mode"\n'
+                  '        android:enabled="true"\n'
+                  '        android:icon="@mipmap/ic_launcher"\n'
+                  '        android:shortcutShortLabel="@string/shortcut_safe_short"\n'
+                  '        android:shortcutLongLabel="@string/shortcut_safe_long">\n'
+                  '        <intent\n'
+                  '            android:action="android.intent.action.VIEW"\n'
+                  f'            android:targetPackage="{xml_escape(APP_ID)}"\n'
+                  f'            android:targetClass="{xml_escape(APP_ID)}.MainActivity"\n'
+                  f'            android:data="{xml_escape(SCHEME)}://safemode" />\n'
+                  '    </shortcut>\n'
+                  '</shortcuts>\n'
+              )
+
+          with open(MANIFEST_PATH, "r", encoding="utf-8") as f:
+              xml = f.read()
+          if 'android:usesCleartextTraffic="true"' not in xml:
+              xml = xml.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
+          if 'android:networkSecurityConfig=' not in xml:
+              xml = xml.replace("<application", '<application android:networkSecurityConfig="@xml/network_security_config"', 1)
+          for perm in [
+              '<uses-permission android:name="android.permission.INTERNET" />',
+              '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
+          ]:
+              if perm not in xml:
+                  xml = xml.replace("<application", f"    {perm}\n    <application", 1)
+          if 'android.app.shortcuts' not in xml:
+              xml = xml.replace(
+                  "</activity>",
+                  '            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />\n        </activity>',
+                  1
+              )
+          with open(MANIFEST_PATH, "w", encoding="utf-8") as f:
+              f.write(xml)
+
+          if os.path.exists(STRINGS_PATH):
+              with open(STRINGS_PATH, "r", encoding="utf-8") as f:
+                  sxml = f.read()
+              esc_name = android_str(APP_NAME)
+              sxml = re.sub(r'(<string name="app_name">)(.*?)(</string>)', lambda m: m.group(1) + esc_name + m.group(3), sxml)
+              sxml = re.sub(r'(<string name="title_activity_main">)(.*?)(</string>)', lambda m: m.group(1) + esc_name + m.group(3), sxml)
+              if 'shortcut_safe_short' not in sxml:
+                  sxml = sxml.replace(
+                      "</resources>",
+                      '    <string name="shortcut_safe_short">مدیریت پوسته</string>\n'
+                      '    <string name="shortcut_safe_long">مدیریت پوسته، کلون و حالت امن</string>\n'
+                      '</resources>',
+                      1
+                  )
+              with open(STRINGS_PATH, "w", encoding="utf-8") as f:
+                  f.write(sxml)
+
+          os.makedirs(MAIN_ACTIVITY_DIR, exist_ok=True)
+          java_src = "\n".join([
+              f"package {APP_ID};",
+              "",
+              "import android.content.Context;",
+              "import android.content.Intent;",
+              "import android.content.pm.ActivityInfo;",
+              "import android.content.pm.ShortcutInfo;",
+              "import android.content.pm.ShortcutManager;",
+              "import android.graphics.Bitmap;",
+              "import android.graphics.BitmapFactory;",
+              "import android.graphics.Color;",
+              "import android.graphics.drawable.Icon;",
+              "import android.net.ConnectivityManager;",
+              "import android.net.Network;",
+              "import android.net.NetworkCapabilities;",
+              "import android.net.Uri;",
+              "import android.os.Build;",
+              "import android.os.Bundle;",
+              "import android.util.Base64;",
+              "import android.view.View;",
+              "import android.view.Window;",
+              "import android.webkit.JavascriptInterface;",
+              "import android.webkit.WebView;",
+              "import androidx.core.graphics.Insets;",
+              "import androidx.core.view.ViewCompat;",
+              "import androidx.core.view.WindowInsetsCompat;",
+              "import androidx.core.view.WindowInsetsControllerCompat;",
+              "import com.getcapacitor.BridgeActivity;",
+              "import java.net.NetworkInterface;",
+              "import java.util.Collections;",
+              "",
+              "public class MainActivity extends BridgeActivity {",
+              f'    private static final String SHORTCUT_SCHEME = "{SCHEME}";',
+              "    private volatile boolean launchSafeMode = false;",
+              '    private volatile String launchSlotId = "";',
+              "    private View rootContentView = null;",
+              "",
+              "    private void inspectIntent(Intent intent) {",
+              "        if (intent == null) return;",
+              "        try {",
+              '            String extraSlot = intent.getStringExtra("nb_slot_id");',
+              "            if (extraSlot != null && !extraSlot.isEmpty()) {",
+              "                launchSlotId = extraSlot;",
+              "                launchSafeMode = false;",
+              "                return;",
+              "            }",
+              "        } catch (Exception ignored) {}",
+              "        Uri data = intent.getData();",
+              "        if (data == null) return;",
+              "        String scheme = data.getScheme();",
+              "        String host = data.getHost();",
+              '        boolean validScheme = SHORTCUT_SCHEME.equals(scheme) || "nabzebourse".equals(scheme) || "nbshell".equals(scheme);',
+              "        if (!validScheme) return;",
+              '        if ("safemode".equals(host)) {',
+              "            launchSafeMode = true;",
+              '            launchSlotId = "";',
+              '        } else if ("slot".equals(host)) {',
+              '            String qid = data.getQueryParameter("id");',
+              "            if (qid != null && !qid.isEmpty()) {",
+              "                launchSlotId = qid;",
+              "                launchSafeMode = false;",
+              "            }",
+              "        }",
+              "    }",
+              "",
+              "    @Override",
+              "    public void onCreate(Bundle savedInstanceState) {",
+              "        inspectIntent(getIntent());",
+              "        super.onCreate(savedInstanceState);",
+              "        rootContentView = findViewById(android.R.id.content);",
+              "        if (Build.VERSION.SDK_INT >= 35 && rootContentView != null) {",
+              "            ViewCompat.setOnApplyWindowInsetsListener(rootContentView, (v, windowInsets) -> {",
+              "                Insets bars = windowInsets.getInsets(",
+              "                    WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()",
+              "                );",
+              "                Insets ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime());",
+              "                v.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, ime.bottom));",
+              "                return windowInsets;",
+              "            });",
+              "        }",
+              "        try {",
+              "            if (this.bridge != null && this.bridge.getWebView() != null) {",
+              "                WebView wv = this.bridge.getWebView();",
+              '                wv.addJavascriptInterface(new NetAndRecoveryInfo(this), "NBNetInfo");',
+              '                wv.addJavascriptInterface(new UniversalShellBridge(this), "NBShell");',
+              "            }",
+              "        } catch (Exception ignored) {}",
+              f'        applyStatusBar("{THEME_COLOR}", false);',
+              "    }",
+              "",
+              "    @Override",
+              "    protected void onNewIntent(Intent intent) {",
+              "        super.onNewIntent(intent);",
+              "        setIntent(intent);",
+              "        inspectIntent(intent);",
+              "        if (this.bridge != null && this.bridge.getWebView() != null) {",
+              "            final WebView wv = this.bridge.getWebView();",
+              "            if (launchSafeMode) {",
+              '                wv.post(() -> wv.loadUrl("https://localhost/index.html?safemode=1"));',
+              "            } else if (!launchSlotId.isEmpty()) {",
+              "                final String sid = Uri.encode(launchSlotId);",
+              '                wv.post(() -> wv.loadUrl("https://localhost/index.html?slot=" + sid));',
+              "            }",
+              "        }",
+              "    }",
+              "",
+              "    private void applyStatusBar(final String hexColor, final boolean darkIcons) {",
+              "        runOnUiThread(() -> {",
+              "            try {",
+              "                int col = Color.parseColor(hexColor);",
+              "                Window win = getWindow();",
+              "                if (win != null) {",
+              "                    if (Build.VERSION.SDK_INT < 35) {",
+              "                        win.setStatusBarColor(col);",
+              "                    } else if (rootContentView != null) {",
+              "                        rootContentView.setBackgroundColor(col);",
+              "                    }",
+              "                    WindowInsetsControllerCompat ctrl = new WindowInsetsControllerCompat(win, win.getDecorView());",
+              "                    ctrl.setAppearanceLightStatusBars(darkIcons);",
+              "                }",
+              "            } catch (Exception ignored) {}",
+              "        });",
+              "    }",
+              "",
+              "    private class NetAndRecoveryInfo {",
+              "        private final Context ctx;",
+              "        NetAndRecoveryInfo(Context c) { this.ctx = c; }",
+              "",
+              "        @JavascriptInterface",
+              "        public boolean consumeSafeModeFlag() {",
+              "            boolean val = launchSafeMode;",
+              "            launchSafeMode = false;",
+              "            return val;",
+              "        }",
+              "",
+              "        @JavascriptInterface",
+              "        public boolean isVpnActive() {",
+              "            try {",
+              "                ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);",
+              "                if (cm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {",
+              "                    Network active = cm.getActiveNetwork();",
+              "                    if (active != null) {",
+              "                        NetworkCapabilities caps = cm.getNetworkCapabilities(active);",
+              "                        if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {",
+              "                            return true;",
+              "                        }",
+              "                    }",
+              "                }",
+              "                for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {",
+              "                    if (!ni.isUp() || ni.getInterfaceAddresses().isEmpty()) continue;",
+              "                    String n = ni.getName().toLowerCase();",
+              '                    if (n.startsWith("tun") || n.startsWith("ppp") || n.startsWith("wg")) {',
+              "                        return true;",
+              "                    }",
+              "                }",
+              "            } catch (Exception ignored) {}",
+              "            return false;",
+              "        }",
+              "    }",
+              "",
+              "    private class UniversalShellBridge {",
+              "        private final Context ctx;",
+              "        UniversalShellBridge(Context c) { this.ctx = c; }",
+              "",
+              "        @JavascriptInterface",
+              "        public String consumeInitialSlotId() {",
+              "            String val = launchSlotId;",
+              '            launchSlotId = "";',
+              "            return val == null ? \"\" : val;",
+              "        }",
+              "",
+              "        @JavascriptInterface",
+              "        public void setStatusBarColor(String hexColor, boolean darkIcons) {",
+              "            if (hexColor == null || hexColor.isEmpty()) return;",
+              "            applyStatusBar(hexColor, darkIcons);",
+              "        }",
+              "",
+              "        @JavascriptInterface",
+              "        public void setOrientation(final String mode) {",
+              "            runOnUiThread(() -> {",
+              "                try {",
+              '                    if ("portrait".equalsIgnoreCase(mode)) {',
+              "                        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);",
+              '                    } else if ("landscape".equalsIgnoreCase(mode)) {',
+              "                        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);",
+              "                    } else {",
+              "                        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);",
+              "                    }",
+              "                } catch (Exception ignored) {}",
+              "            });",
+              "        }",
+              "",
+              "        @JavascriptInterface",
+              "        public String pinAppShortcut(String slotId, String label, String iconDataUrl) {",
+              '            if (slotId == null || slotId.trim().isEmpty()) return "ERR_EMPTY_SLOT";',
+              "            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {",
+              '                return "UNSUPPORTED_ANDROID_VERSION";',
+              "            }",
+              "            try {",
+              "                ShortcutManager sm = ctx.getSystemService(ShortcutManager.class);",
+              '                if (sm == null || !sm.isRequestPinShortcutSupported()) return "UNSUPPORTED_LAUNCHER";',
+              '                String safeLabel = (label == null || label.trim().isEmpty()) ? "App" : label.trim();',
+              "                if (safeLabel.length() > 24) safeLabel = safeLabel.substring(0, 24);",
+              "                Icon ico = Icon.createWithResource(ctx, R.mipmap.ic_launcher);",
+              "                if (iconDataUrl != null && iconDataUrl.contains(\",\")) {",
+              "                    try {",
+              '                        String b64 = iconDataUrl.substring(iconDataUrl.indexOf(",") + 1).trim();',
+              "                        byte[] bytes = Base64.decode(b64, Base64.DEFAULT);",
+              "                        Bitmap rawBmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);",
+              "                        if (rawBmp != null) {",
+              "                            Bitmap scaled = Bitmap.createScaledBitmap(rawBmp, 192, 192, true);",
+              "                            ico = Icon.createWithBitmap(scaled);",
+              "                        }",
+              "                    } catch (Exception ignored) {}",
+              "                }",
+              "                Intent launchIntent = new Intent(ctx, MainActivity.class);",
+              "                launchIntent.setAction(Intent.ACTION_VIEW);",
+              '                launchIntent.setData(Uri.parse(SHORTCUT_SCHEME + "://slot?id=" + Uri.encode(slotId)));',
+              '                launchIntent.putExtra("nb_slot_id", slotId);',
+              "                launchIntent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);",
+              '                ShortcutInfo pinInfo = new ShortcutInfo.Builder(ctx, "nb_slot_" + slotId)',
+              "                    .setShortLabel(safeLabel)",
+              "                    .setLongLabel(safeLabel)",
+              "                    .setIcon(ico)",
+              "                    .setIntent(launchIntent)",
+              "                    .build();",
+              "                boolean ok = sm.requestPinShortcut(pinInfo, null);",
+              '                return ok ? "OK" : "DENIED";',
+              "            } catch (Exception ex) {",
+              '                return "ERR:" + ex.getMessage();',
+              "            }",
+              "        }",
+              "    }",
+              "}",
+              ""
+          ])
+          with open(MAIN_ACTIVITY_PATH, "w", encoding="utf-8") as f:
+              f.write(java_src)
+          print(f"Wrote MainActivity.java at {MAIN_ACTIVITY_PATH}")
+
+          if os.path.exists(VARIABLES_GRADLE):
+              with open(VARIABLES_GRADLE, "r", encoding="utf-8") as f:
+                  vg = f.read()
+              vg = re.sub(r'minSdkVersion\s*=\s*\d+', 'minSdkVersion = 22', vg)
+              with open(VARIABLES_GRADLE, "w", encoding="utf-8") as f:
+                  f.write(vg)
+
+          with open("www/index.html", "r", encoding="utf-8") as f:
+              html_txt = f.read()
+          m = re.search(r'id="app-icon-link"[^>]+href="data:image/png;base64,([^"]+)"', html_txt)
+          if m:
+              master = Image.open(io.BytesIO(base64.b64decode(m.group(1)))).convert("RGBA")
+              densities = {
+                  "mipmap-mdpi": (48, 108),
+                  "mipmap-hdpi": (72, 162),
+                  "mipmap-xhdpi": (96, 216),
+                  "mipmap-xxhdpi": (144, 324),
+                  "mipmap-xxxhdpi": (192, 432),
+              }
+              for folder, (sq_sz, fg_sz) in densities.items():
+                  out_dir = os.path.join(RES_DIR, folder)
+                  os.makedirs(out_dir, exist_ok=True)
+                  master.resize((sq_sz, sq_sz), Image.Resampling.LANCZOS).save(os.path.join(out_dir, "ic_launcher.png"), "PNG")
+                  rd_img = master.resize((sq_sz, sq_sz), Image.Resampling.LANCZOS)
+                  mask = Image.new("L", (sq_sz, sq_sz), 0)
+                  ImageDraw.Draw(mask).ellipse((0, 0, sq_sz - 1, sq_sz - 1), fill=255)
+                  rd_out = Image.new("RGBA", (sq_sz, sq_sz), (0, 0, 0, 0))
+                  rd_out.paste(rd_img, (0, 0), mask)
+                  rd_out.save(os.path.join(out_dir, "ic_launcher_round.png"), "PNG")
+                  inner = int(round(fg_sz * 0.70))
+                  fg_canvas = Image.new("RGBA", (fg_sz, fg_sz), (255, 255, 255, 0))
+                  off = (fg_sz - inner) // 2
+                  fg_canvas.paste(master.resize((inner, inner), Image.Resampling.LANCZOS), (off, off))
+                  fg_canvas.save(os.path.join(out_dir, "ic_launcher_foreground.png"), "PNG")
+
+              for old_f in [
+                  os.path.join(RES_DIR, "drawable", "ic_launcher_background.xml"),
+                  os.path.join(RES_DIR, "drawable-v24", "ic_launcher_foreground.xml"),
+              ]:
+                  if os.path.exists(old_f):
+                      os.remove(old_f)
+
+              values_dir = os.path.join(RES_DIR, "values")
+              os.makedirs(values_dir, exist_ok=True)
+              with open(os.path.join(values_dir, "ic_launcher_background.xml"), "w", encoding="utf-8") as f:
+                  f.write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#FFFFFF</color>\n</resources>\n')
+
+              anydpi_dir = os.path.join(RES_DIR, "mipmap-anydpi-v26")
+              os.makedirs(anydpi_dir, exist_ok=True)
+              adaptive_xml = (
+                  '<?xml version="1.0" encoding="utf-8"?>\n'
+                  '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
+                  '    <background android:drawable="@color/ic_launcher_background" />\n'
+                  '    <foreground android:drawable="@mipmap/ic_launcher_foreground" />\n'
+                  '</adaptive-icon>\n'
+              )
+              for xname in ("ic_launcher.xml", "ic_launcher_round.xml"):
+                  with open(os.path.join(anydpi_dir, xname), "w", encoding="utf-8") as f:
+                      f.write(adaptive_xml)
+              print("Generated all custom Android launcher icons cleanly.")
+          PYEOF
+          npx cap sync android
+
+      - name: Build Debug APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk "../${NB_APK_NAME}"
+
+      - name: Publish direct APK download in Releases
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          LATEST_FLAG=""
+          if [ "${NB_RELEASE_LATEST}" = "true" ]; then
+            LATEST_FLAG="--latest"
+          fi
+          gh release create "${NB_RELEASE_TAG}" "${NB_APK_NAME}" \
+            --title "${NB_APP_NAME} — v${NB_VERSION} (#${{ github.run_number }})" \
+            --notes "پکیج‌آیدی: ${NB_APP_ID} — پوسته همه‌کاره HTML v10 با پشتیبانی از شورتکات صفحه اصلی، حالت امن، تشخیص VPN و کلون‌ساز" \
+            ${LATEST_FLAG}
+
+      - name: Upload APK backup artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NB_ARTIFACT_NAME }}
+          path: ${{ env.NB_APK_NAME }}
+          retention-days: 30

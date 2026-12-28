@@ -1,0 +1,11 @@
+{
+  "appName": "پوسته همه‌کاره من",
+  "appId": "ir.myapps.shell1",
+  "appKind": "universal_html",
+  "version": "10.0",
+  "showOrb": true,
+  "safeAreaPad": true,
+  "themeColor": "#0e797c",
+  "isClone": false,
+  "slug": "shell1"
+}
