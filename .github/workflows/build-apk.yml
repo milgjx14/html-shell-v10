@@ -1,0 +1,302 @@
+name: Build Universal HTML App Shell & Clone APK (v10)
+
+on:
+  push:
+    branches: [ main, master ]
+    paths-ignore:
+      - 'clones/**'
+  workflow_dispatch:
+    inputs:
+      clone_dir:
+        description: 'Optional clone folder (e.g. clones/clone123). Leave empty for main app or root clone.json.'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Ensure Pillow is installed for icon generation
+        run: python3 -c "import PIL" 2>/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq python3-pil)
+
+      - name: Prepare Capacitor project (Main app, clone_dir, or root clone.json)
+        env:
+          CLONE_DIR_INPUT: ${{ inputs.clone_dir }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          python3 - << 'PYEOF'
+          import os, re, json, base64, shutil, html as htmllib
+
+          def sanitize_app_id(raw, fallback_slug="app100"):
+              clean = re.sub(r"[^a-z0-9._]", "", str(raw or "").lower())
+              valid = []
+              for seg in clean.split("."):
+                  seg = re.sub(r"^[^a-z]+", "", seg)
+                  seg = re.sub(r"[^a-z0-9_]", "", seg)
+                  if len(seg) >= 2:
+                      valid.append(seg)
+              if len(valid) < 3:
+                  fb = re.sub(r"[^a-z0-9]", "", fallback_slug.lower()) or "app100"
+                  if not fb[0].isalpha():
+                      fb = "a" + fb
+                  return f"ir.nbclone.{fb}"
+              return ".".join(valid[:4])
+
+          def make_blank_html(app_name, theme_color):
+              col = re.sub(r"[^#a-fA-F0-9]", "", str(theme_color or "#0f766e")) or "#0f766e"
+              nm = htmllib.escape(str(app_name or "پوسته همه‌کاره آماده"))
+              return (
+                  '<!DOCTYPE html>\n<html lang="fa" dir="rtl">\n<head>\n'
+                  '  <meta charset="UTF-8">\n'
+                  '  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">\n'
+                  f'  <title>{nm}</title>\n'
+                  '  <style>*{box-sizing:border-box}body{margin:0;font-family:system-ui,Tahoma,sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;direction:rtl}'
+                  '.card{max-width:420px;width:92%;background:#fff;border:1px solid #cbd5e1;border-radius:18px;padding:22px;text-align:center}'
+                  f'button{{display:block;width:100%;padding:12px;border-radius:12px;border:none;background:{col};color:#fff;font-weight:800;margin-top:10px;cursor:pointer}}</style>\n'
+                  '</head>\n<body>\n  <div class="card">\n'
+                  f'    <h1>{nm}</h1>\n'
+                  '    <p>پوسته آماده است؛ از دکمه زیر می‌توانی فایل HTML دلخواهت را سوار کنی.</p>\n'
+                  '    <button onclick="window.__NB_SHELL && window.__NB_SHELL.openHub(\'clone\')">📄 سوار کردن فایل HTML / ساخت اپ</button>\n'
+                  '  </div>\n'
+                  '  <script>if(window.__NB_BOOT_HEARTBEAT)window.__NB_BOOT_HEARTBEAT();</script>\n'
+                  '</body>\n</html>\n'
+              )
+
+          if not os.path.exists("index.html"):
+              raise FileNotFoundError("index.html (Universal Bootloader v10) not found in repository root!")
+
+          clone_dir_input = (os.environ.get("CLONE_DIR_INPUT") or "").strip().strip("/")
+          run_num = (os.environ.get("RUN_NUMBER") or "1").strip()
+
+          src_dir = ""
+          if clone_dir_input:
+              norm_dir = os.path.normpath(clone_dir_input)
+              if norm_dir.startswith("..") or os.path.isabs(norm_dir):
+                  raise ValueError(f"Invalid clone_dir path: {clone_dir_input}")
+              if not os.path.isdir(norm_dir):
+                  raise FileNotFoundError(f"clone_dir not found: {norm_dir}")
+              src_dir = norm_dir
+          elif os.path.exists("clone.json"):
+              src_dir = "."
+
+          cfg = {
+              "appName": "نبض بورس پرو",
+              "appId": "ir.nabzebourse.pro",
+              "appKind": "native_nb",
+              "version": "10.0",
+              "showOrb": False,
+              "safeAreaPad": False,
+              "themeColor": "#0f766e",
+              "isClone": False,
+              "slug": ""
+          }
+
+          if src_dir:
+              cfg_path = os.path.join(src_dir, "clone.json")
+              if not os.path.exists(cfg_path):
+                  raise FileNotFoundError(f"clone.json not found in {src_dir}")
+              with open(cfg_path, "r", encoding="utf-8") as f:
+                  user_cfg = json.load(f)
+              for k in ["appName", "appId", "appKind", "version", "showOrb", "safeAreaPad", "themeColor", "isClone", "slug"]:
+                  if k in user_cfg and user_cfg[k] is not None:
+                      cfg[k] = user_cfg[k]
+              cfg["isClone"] = bool(clone_dir_input) or bool(user_cfg.get("isClone", True))
+
+          cfg["appName"] = re.sub(r"[\r\n]+", " ", str(cfg.get("appName") or "نبض بورس پرو")).strip()
+          raw_slug = re.sub(r"[^a-z0-9]+", "", str(cfg.get("slug") or (os.path.basename(src_dir) if clone_dir_input else "")).lower())[:20]
+          if not raw_slug or not raw_slug[0].isalpha():
+              raw_slug = "clone" + raw_slug
+          cfg["appId"] = sanitize_app_id(cfg.get("appId"), raw_slug)
+          cfg["appKind"] = "universal_html" if cfg.get("appKind") == "universal_html" else "native_nb"
+          cfg["version"] = re.sub(r"[\r\n]+", "", str(cfg.get("version") or "10.0")).strip() or "10.0"
+          cfg["showOrb"] = bool(cfg.get("showOrb", cfg["appKind"] == "universal_html"))
+          cfg["safeAreaPad"] = bool(cfg.get("safeAreaPad", cfg["appKind"] == "universal_html"))
+          theme_clean = re.sub(r"[^#a-fA-F0-9]", "", str(cfg.get("themeColor") or "#0f766e"))
+          if not re.match(r"^#[0-9a-fA-F]{6}$", theme_clean):
+              theme_clean = "#0f766e"
+          cfg["themeColor"] = theme_clean
+
+          if cfg["appId"] == "ir.nabzebourse.pro" and not clone_dir_input:
+              shortcut_scheme = "nabzebourse"
+          else:
+              shortcut_scheme = "nb" + re.sub(r"[^a-z0-9]", "", cfg["appId"].lower())[-16:]
+
+          os.makedirs("www", exist_ok=True)
+          with open("index.html", "r", encoding="utf-8") as f:
+              boot_html = f.read()
+
+          # تزریق پیکربندی کارخانه‌ای داخل بوت‌لودر (بدون دستکاری فایل اصلی مخزن)
+          cfg_js_obj = {
+              "appName": cfg["appName"],
+              "appId": cfg["appId"],
+              "appKind": cfg["appKind"],
+              "version": cfg["version"],
+              "showOrb": cfg["showOrb"],
+              "safeAreaPad": cfg["safeAreaPad"],
+              "themeColor": cfg["themeColor"],
+              "isClone": cfg["isClone"]
+          }
+          cfg_block = (
+              "/*__NB_FACTORY_CFG_START__*/\n"
+              f"    window.__NB_FACTORY_CONFIG = {json.dumps(cfg_js_obj, ensure_ascii=False, indent=6)};\n"
+              "    /*__NB_FACTORY_CFG_END__*/"
+          )
+          new_boot, n_rep = re.subn(
+              r"/\*__NB_FACTORY_CFG_START__\*/[\s\S]*?/\*__NB_FACTORY_CFG_END__\*/",
+              lambda _: cfg_block,
+              boot_html,
+              count=1
+          )
+          if n_rep != 1:
+              raise RuntimeError("Could not locate __NB_FACTORY_CFG_START__/__NB_FACTORY_CFG_END__ markers in index.html")
+
+          # جایگزینی آیکون اگر icon.png داخل پوشه کلون (یا ریشه) وجود دارد
+          icon_path = os.path.join(src_dir, "icon.png") if src_dir else ""
+          if icon_path and os.path.exists(icon_path):
+              with open(icon_path, "rb") as imgf:
+                  b64_ico = base64.b64encode(imgf.read()).decode("ascii")
+              new_uri = f'href="data:image/png;base64,{b64_ico}"'
+              new_boot, n_ico = re.subn(
+                  r'(id="app-icon-link"[^>]+?)href="data:image/png;base64,[^"]+"',
+                  lambda m: m.group(1) + new_uri,
+                  new_boot,
+                  count=1
+              )
+              if n_ico == 1:
+                  print(f"Embedded custom icon from {icon_path} ({len(b64_ico)} b64 chars).")
+              else:
+                  print("WARN: Could not replace app-icon-link URI in index.html; keeping default icon.")
+
+          with open(os.path.join("www", "index.html"), "w", encoding="utf-8") as f:
+              f.write(new_boot)
+
+          # انتخاب فایل app-core.html (کلون -> ریشه -> خالی برای پوسته عمومی)
+          core_candidate = os.path.join(src_dir, "app-core.html") if (src_dir and os.path.exists(os.path.join(src_dir, "app-core.html"))) else ""
+          if core_candidate:
+              shutil.copy2(core_candidate, os.path.join("www", "app-core.html"))
+              print(f"Copied core HTML from {core_candidate}")
+          elif os.path.exists("app-core.html") and not clone_dir_input:
+              shutil.copy2("app-core.html", os.path.join("www", "app-core.html"))
+              print("Copied core HTML from ./app-core.html")
+          elif cfg["appKind"] == "universal_html":
+              with open(os.path.join("www", "app-core.html"), "w", encoding="utf-8") as f:
+                  f.write(make_blank_html(cfg["appName"], cfg["themeColor"]))
+              print("Generated blank universal HTML for www/app-core.html")
+          else:
+              raise FileNotFoundError("app-core.html not found!")
+
+          pkg_slug = re.sub(r"[^a-z0-9-]+", "-", cfg["appId"].replace(".", "-")).strip("-") or "nb-shell-app"
+          semver = cfg["version"] if re.match(r"^\d+\.\d+\.\d+$", cfg["version"]) else (
+              f"{cfg['version']}.0" if re.match(r"^\d+\.\d+$", cfg["version"]) else "10.0.0"
+          )
+
+          with open("package.json", "w", encoding="utf-8") as f:
+              json.dump({
+                  "name": pkg_slug,
+                  "version": semver,
+                  "private": True,
+                  "dependencies": {
+                      "@capacitor/core": "^6.1.2",
+                      "@capacitor/android": "^6.1.2",
+                      "@capacitor/app": "^6.0.1"
+                  },
+                  "devDependencies": {
+                      "@capacitor/cli": "^6.1.2"
+                  }
+              }, f, indent=2)
+
+          with open("capacitor.config.json", "w", encoding="utf-8") as f:
+              json.dump({
+                  "appId": cfg["appId"],
+                  "appName": cfg["appName"],
+                  "webDir": "www",
+                  "bundledWebRuntime": False,
+                  "plugins": {
+                      "CapacitorHttp": { "enabled": True }
+                  },
+                  "android": {
+                      "allowMixedContent": True
+                  }
+              }, f, ensure_ascii=False, indent=2)
+
+          is_clone_flag = bool(clone_dir_input)
+          apk_name = f"Clone-{raw_slug}.apk" if is_clone_flag else ("CustomApp.apk" if src_dir else "NabzeBoursePro.apk")
+          release_tag = f"clone-{raw_slug}-{run_num}" if is_clone_flag else f"v10-build-{run_num}"
+          artifact_name = f"Clone-{raw_slug}-APK" if is_clone_flag else "NabzeBoursePro-v10-APK"
+          pkg_path = os.path.join(*cfg["appId"].split("."))
+
+          meta = {
+              "appName": cfg["appName"],
+              "appId": cfg["appId"],
+              "appKind": cfg["appKind"],
+              "version": cfg["version"],
+              "themeColor": cfg["themeColor"],
+              "isClone": is_clone_flag,
+              "hasRootClone": bool(src_dir),
+              "shortcutScheme": shortcut_scheme,
+              "pkgPath": pkg_path,
+              "apkName": apk_name,
+              "releaseTag": release_tag,
+              "artifactName": artifact_name
+          }
+          with open("build_meta.json", "w", encoding="utf-8") as f:
+              json.dump(meta, f, ensure_ascii=False, indent=2)
+
+          gh_env = os.environ.get("GITHUB_ENV")
+          if gh_env:
+              with open(gh_env, "a", encoding="utf-8") as ef:
+                  ef.write(f"NB_APP_NAME={cfg['appName']}\n")
+                  ef.write(f"NB_APP_ID={cfg['appId']}\n")
+                  ef.write(f"NB_VERSION={cfg['version']}\n")
+                  ef.write(f"NB_APK_NAME={apk_name}\n")
+                  ef.write(f"NB_RELEASE_TAG={release_tag}\n")
+                  ef.write(f"NB_ARTIFACT_NAME={artifact_name}\n")
+                  ef.write(f"NB_IS_CLONE={'true' if is_clone_flag else 'false'}\n")
+                  ef.write(f"NB_RELEASE_LATEST={'false' if is_clone_flag else 'true'}\n")
+
+          print("Prepared build target:", json.dumps(meta, ensure_ascii=False))
+          PYEOF
+
+      - name: Verify JS syntax of prepared www/index.html and www/app-core.html
+        run: |
+          python3 - << 'PYEOF'
+          import os, re, subprocess, sys
+          for path in ["www/index.html", "www/app-core.html"]:
+              if not os.path.exists(path):
+                  raise FileNotFoundError(f"{path} not found!")
+              with open(path, "r", encoding="utf-8") as f:
+                  txt = f.read()
+              scripts = re.findall(r"<script\b([^>]*)>([\s\S]*?)</script>", txt, re.I)
+              if not scripts:
+                  print(f"INFO: No <script> blocks in {path} (pure HTML/CSS).")
+                  continue
+              checked = 0
+              for idx, (attrs, sc) in enumerate(scripts):
+                  if not sc.strip():
+                      continue
+                  tm = re.search(r"\btype\s*=\s*['\"]?([^'\"\s>]+)", attrs, re.I)
+                  stype = tm.group(1).lower() if tm else ""
+                  if stype and stype not in ("text/javascript", "application/javascript", "module"):
+                      print(f"INFO: Skipping non-JS script #{idx+1} (type={stype}) in {path}.")
+                      continue
+                  ext = ".mjs" if stype == "module" else ".js"
+                  tmp = f"/tmp/ci_check_{os.path.basename(path)}_{idx}{ext}"
+                  with open(tmp, "w",
